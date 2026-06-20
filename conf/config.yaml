@@ -1,0 +1,47 @@
+# Benchmark configuration — single source of truth for all experiment constants.
+# Override any value on the command line, e.g.:
+#   uv run main.py benchmark.repeats=3 benchmark.epsilon=0.3
+
+benchmark:
+  # N sweep: dense 100→2000 (resolves the crossover) + sparse anchors (shows O(N²) tail)
+  sizes:
+    dense_start: 100
+    dense_stop: 2000
+    dense_step: 100
+    anchors: [3000, 5000, 7500, 10000]
+  # DBSCAN parameters — held fixed across all N so only the data structure changes
+  epsilon: 0.5
+  minpts: 5
+  # Timing
+  repeats: 30         # timed runs per (backend, size) cell
+  warmup: 3           # discarded warm-up runs (absorbs cold-cache / import costs)
+  confidence: 0.95    # Student-t CI level
+  random_state: 42
+  backends: [Linear, Quadtree, Box-graph]
+  # Lower bound on N for the asymptotic power-law fit.
+  # Below this, a fixed per-query overhead (the Python driver loop) flattens the
+  # slope; fitting only the tail gives the true complexity exponent.
+  asymptotic_min_n: 1000
+
+data:
+  # Constant-density design: n_clusters = n_blob / points_per_cluster,
+  # domain side ∝ cluster_spacing * sqrt(n_clusters).  This keeps each
+  # epsilon-ball at O(1) points regardless of N.
+  points_per_cluster: 200
+  cluster_std: 1.0
+  cluster_spacing: 10.0
+  noise_fraction: 0.10
+
+paths:
+  results_dir: results
+
+# Hydra housekeeping: stay in the original working directory and don't create
+# timestamped output folders next to the script.
+hydra:
+  run:
+    dir: ${hydra:runtime.cwd}
+  output_subdir: null
+  job_logging:
+    handlers:
+      console:
+        level: WARNING

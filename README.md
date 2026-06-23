@@ -1,235 +1,409 @@
-# Spatial-query strategies for DBSCAN
+# When does a linear scan beat a spatial index for DBSCAN?
 
-An empirical study of three ways to answer the *range query* at the heart of
-DBSCAN — "give me every point within `epsilon` of point *i*" — and how their
-cost scales with dataset size. The clustering algorithm is held fixed; only the
-neighbour-lookup data structure changes, so every difference in timing is
-attributable to the structure alone.
+An empirical investigation into the range-query backends of DBSCAN across varying
+neighbourhood-density regimes. The clustering algorithm is held fixed throughout;
+only the data structure used to answer "give me every point within `epsilon` of
+point *i*" changes. Every timing difference is therefore attributable to the data
+structure, not to the clustering logic.
+
+---
 
 ## Research question
 
-> How does the efficiency (**initialisation time** vs **query time**) of the
-> Quadtree, Box-graph, and Linear approaches compare as the dataset size scales,
-> and at what threshold does the data-structure overhead become worth it?
+> Across neighbourhood-density regimes, how do the linear scan, quadtree, and
+> box-graph DBSCAN range-query backends compare, and **at what neighbourhood size
+> k does the linear scan become competitive with — or faster than — the structured
+> approaches?**
 
-## The three backends
+This frames the problem as an investigative question rather than a foregone
+conclusion. The conventional wisdom — "spatial indices always outperform brute
+force for large N" — is only true when the data is sparse relative to the query
+radius. The study makes the controlled variable explicit: **k**, the average
+number of points within `epsilon` of a query point (the neighbourhood size), and
+sweeps it from a small constant to k ≈ N to locate the exact crossover.
 
-DBSCAN repeatedly asks for the `epsilon`-neighbourhood of a point. Each backend
-answers that query differently:
+---
 
-| Backend       | Idea                                                              | Build cost | Per-query cost | Total (expected) |
-| ------------- | ---------------------------------------------------------------- | ---------- | -------------- | ---------------- |
-| **Linear**    | Brute force — squared distance to *every* point, keep those ≤ ε   | O(1)       | O(N)           | **O(N²)**        |
-| **Quadtree**  | Recursive 2-D space partition; prune quadrants that can't overlap the query box, refine survivors by distance | O(N log N) | ~O(log N) | **O(N log N)** |
-| **Box-graph** | Uniform grid of ε-sized cells; a neighbour must lie in the point's own cell or one of its 8 neighbours (a 3×3 block) | O(N) | ~O(1) | **O(N)** |
+## Background: the three backends
 
-Implementation notes (see [`spatial_algo/indices.py`](spatial_algo/indices.py)):
+DBSCAN repeatedly asks for the `epsilon`-neighbourhood of a point. Three
+algorithms answer this query at different cost:
 
-* **Linear** keeps only a reference to the points — zero build cost — and computes
-  all squared distances with a single vectorised `einsum` per query.
-* **Quadtree** splits a leaf once it holds more than 16 points, stopping at a
-  minimum cell size of `ε/8` to avoid pathological depth when points coincide.
-  Queries walk the tree with an explicit stack, discarding any node whose
-  bounding box cannot intersect the `[x±ε, y±ε]` query box.
-* **Box-graph** uses cells of side exactly `ε`, so the 3×3 block around a point
-  is guaranteed to contain every point within `ε`. Cells are stored sparsely in
-  a dictionary, so empty space costs nothing.
+| Backend       | Core idea                                                         | Build | Per-query   | Total (sparse k) |
+| ------------- | ----------------------------------------------------------------- | ----- | ----------- | ---------------- |
+| **Linear**    | Brute force — compare every point, keep those within ε            | O(1)  | O(N)        | **O(N²)**        |
+| **Quadtree**  | Recursive spatial partition; prune nodes whose box cannot overlap the ε-ball, refine survivors | O(N log N) | O(log N + k) | **O(N log N)** |
+| **Box-graph** | Uniform grid of ε-wide cells; every neighbour falls in the 3×3 block around the query cell | O(N) | O(k)   | **O(N)**         |
 
-All three implement the same `SpatialIndex.region_query(i)` interface, and
-[`spatial_algo/dbscan.py`](spatial_algo/dbscan.py) runs unchanged on any of them.
+### Implementation fairness
+
+A subtle but critical correctness requirement: for the comparison to be
+algorithmic rather than implementation-level, **all three backends must pay the
+same per-element access cost** in their distance loops.
+
+The point cloud is converted **once**, outside any index and untimed, into a
+shared plain Python `list` of `(x, y)` tuples. Every backend is then built from
+that same list. Linear keeps only a reference to it (O(1) build, genuinely no
+preprocessing), while Box-graph and Quadtree build their structures on top. All
+distance arithmetic is pure Python throughout — no NumPy vectorisation inside any
+query — so timings measure how many comparisons each algorithm makes, not how fast
+C code runs.
+
+An earlier version of this study had Linear iterating the raw NumPy array (one
+`float(pts[j,0])` call per element) while the structured backends iterated Python
+tuples. That per-element penalty alone made Linear look slower than it should at
+high density, masking the real crossover. The shared-list design removes this bias.
+
+---
+
+## Why neighbourhood density is the decisive variable
+
+The per-query work of each backend, for a full DBSCAN run of N queries, breaks
+down as:
+
+| Backend   | Query work per DBSCAN run | Scales with k? |
+| --------- | ------------------------- | -------------- |
+| Linear    | N × N comparisons         | **No** — always scans all N |
+| Box-graph | N × ~k comparisons        | Yes — proportional to k |
+| Quadtree  | N × (log N + k) ops       | Yes — grows with k |
+
+Linear's total cost is independent of k. The structured backends' cost grows with
+k. This means the speedup ratio (Linear ÷ structure) ≈ N/k:
+
+- **k small (e.g. k = 10, N = 1500):** ratio ≈ 150×. The structure is
+  overwhelmingly faster.
+- **k = N/2 (k = 750):** ratio ≈ 2×. Structures are barely worth the build cost.
+- **k = N:** both backends do ~N distance checks per query, but the structures
+  carry additional bookkeeping (9 dict lookups per query for the grid; tree
+  traversal for the quadtree) that Linear does not. Linear can now win on the
+  constant factor.
+
+The crossover is therefore not a function of N alone — it is a function of k/N.
+The study controls this directly by varying the spatial spread of the data.
+
+---
 
 ## Methodology
 
-### Data generation — constant density
+### Data generation
 
-Datasets are `sklearn.datasets.make_blobs` clusters plus 10 % uniform noise. The
-crucial design choice is **how the data scales with N**.
+Datasets are generated using `sklearn.datasets.make_blobs` (Gaussian clusters)
+plus uniform noise, via [`spatial_algo/data.py`](spatial_algo/data.py). Two
+scaling designs are used:
 
-![Example dataset](results/dataset.png)
+* **Constant density (`scaling="constant"`):** the number of clusters grows ∝ N
+  and the domain area grows ∝ N (side ∝ √N). Each ε-ball therefore captures O(1)
+  points on average regardless of N. This is the design that keeps the complexity
+  classes separated.
 
-*A single generated dataset (N=10000): Gaussian blobs (coloured by DBSCAN
-cluster) embedded in uniform noise (grey). Small stray colours are noise points
-that happened to clump into incidental clusters — genuine DBSCAN behaviour.*
+* **Fixed domain (`scaling="fixed"`):** a small, fixed number of clusters in a
+  fixed-area domain. Growing N packs more points into the same space, so k grows
+  ∝ N. All three backends degrade toward O(N²) under this design.
 
-The naïve approach — a fixed number of clusters in a fixed-size box — has a trap.
-As N grows, that fixed region just gets **denser**, so the number of points
-within `ε` of any query point grows ∝ N. Then *every* backend does O(N) work per
-query (the grid's 3×3 block, the quadtree's pruned region, and the linear scan
-all return O(N) points), and all three collapse to O(N²), differing only by a
-constant factor. This is not a hypothetical — it is exactly what an earlier
-fixed-domain version of this benchmark showed.
+For **Experiment A** (the density sweep), the neighbourhood size k is varied
+directly by shrinking `cluster_std` — tightening a single Gaussian blob packs its
+points closer together until every point sees every other within ε, driving
+k from ~6 to ~N.
 
-To expose the true complexity classes we instead hold **density constant**: the
-number of clusters grows ∝ N and they are scattered over a domain whose **area
-grows ∝ N** (linear extent ∝ √N), with cluster spread and noise rate fixed. Each
-`ε`-ball then contains O(1) points on average, regardless of N.
+### Measuring k
 
-![Dataset scaling](results/dataset_scaling.png)
+k is **measured empirically** per cell, not assumed. After generating the
+base-seed dataset, a sampled LinearIndex pass computes the mean neighbourhood
+size. This is the x-axis of the headline figures: ground truth, not a proxy
+derived from parameter values.
 
-*The same generator at three sizes. The domain grows (±5 → ±15 → ±35) and the
-cluster count grows with it (4 → 9 → 39), but each cluster keeps the same size,
-spread, and spacing — the local density is identical.*
+### Timing and statistics
 
-We verify this empirically by sampling points and counting how many neighbours
-fall within `ε`:
+Each `(backend, cell)` combination runs:
+
+- **3 warmup passes** (discarded) to absorb cold-cache / interpreter JIT costs.
+- **N timed repeats**, each on an **independently generated dataset** (seed =
+  `random_state + i`). This means the 95 % confidence intervals capture
+  **between-dataset variance** as well as timing jitter — the CIs speak to
+  whether the result holds across datasets of this kind, not just one instance.
+- Results are reported as **mean ± 95 % Student-t CI**, drawn as shaded bands.
+
+Repeat 0 uses `random_state` for every backend at a given size, giving a common
+reference dataset for the clustering-agreement check.
+
+### Correctness gate
+
+Before any timing is trusted, all three backends are asserted to produce
+**identical clusterings** on the base-seed dataset. Cluster IDs depend on DBSCAN
+visit order and are not meaningful, so the check compares the order-independent
+*partition* (each cluster as a frozenset of member indices, ignoring noise). A
+mismatch raises an immediate error.
+
+---
+
+## Experiments
+
+### Experiment A — density sweep at fixed N (headline)
+
+**Purpose:** directly locate the k at which each structure loses its advantage
+over the linear scan, by holding N = 1500 fixed and sweeping k from sparse to
+fully dense. `cluster_std` is shrunk from 6.0 → 0.1 (nine steps), raising the
+measured k from ~6 to ~1500 ≈ N.
+
+**Why this design:** varying N confounds the effect of density and dataset size.
+Fixing N and varying k isolates the density variable cleanly.
+
+![Query time vs density](results/query_vs_density.png)
+
+*Query time vs measured k at N=1500. Linear's curve is nearly horizontal — it
+always scans all 1500 points regardless of how many are returned. The structured
+backends rise steeply, converging with Linear near k ≈ N.*
+
+| k     | Linear    | Quadtree  | Box-graph | Quadtree speedup | Box-graph speedup |
+| ----: | --------: | --------: | --------: | ---------------: | ----------------: |
+|     6 | 107.4 ms  |   6.9 ms  |   3.4 ms  | **15.6×**        | **31.9×**         |
+|    12 | 108.3 ms  |   9.0 ms  |   5.0 ms  | 12.0×            | 21.5×             |
+|    29 | 111.2 ms  |  13.6 ms  |   9.3 ms  | 8.2×             | 12.0×             |
+|    78 | 113.5 ms  |  25.4 ms  |  21.3 ms  | 4.5×             | 5.3×              |
+|   169 | 120.2 ms  |  44.1 ms  |  41.3 ms  | 2.7×             | 2.9×              |
+|   419 | 134.4 ms  |  88.9 ms  |  83.7 ms  | 1.5×             | 1.6×              |
+|   916 | 153.8 ms  | 160.6 ms  | 133.8 ms  | **0.96×**        | 1.15×             |
+|  1404 | 162.6 ms  | 196.0 ms  | 158.2 ms  | 0.83×            | 1.03×             |
+|  1500 | 161.0 ms  | 184.0 ms  | 155.4 ms  | 0.87×            | **1.04×**         |
+
+![Speedup vs density](results/speedup_vs_density.png)
+
+*Speedup (Linear total time ÷ structure total time). Above the dashed line the
+structure is faster; below it Linear wins. Dotted verticals mark where each
+backend crosses parity.*
+
+#### Crossover thresholds
+
+| Structure | Linear reaches parity | Linear becomes faster |
+| --------- | --------------------- | --------------------- |
+| Quadtree  | k ≈ 916 (**≈ 0.61 N**) | k ≈ 916 (**≈ 0.61 N**) |
+| Box-graph | k ≈ 1500 (**≈ N**)     | never within range     |
+
+#### Why the two structures differ
+
+**Quadtree loses to Linear once k ≳ 0.6 N.** When neighbourhoods are large,
+almost no bounding boxes can be pruned — the tree traversal visits most nodes and
+then still has to refine ~k ≈ N candidates with a distance loop. This means the
+quadtree's total per-query work is approximately `log N (traversal) + N (refinement)`,
+while Linear does only `N (scan)`. The traversal overhead is pure dead weight once
+pruning stops working. At k=1500, Quadtree takes 184 ms vs Linear's 161 ms — a
+14 % penalty.
+
+**Box-graph never loses.** Its query consists of exactly nine dictionary lookups
+(to read the 3×3 cell block) plus a distance loop over the k candidates. When
+k = N all candidates are in those nine cells and the loop does N distance checks —
+identical to Linear's scan. The nine dict lookups are O(1) overhead regardless of
+k or N, so Box-graph's total work always stays at most slightly above Linear's.
+At k=1500, Box-graph (155 ms) is marginally faster than Linear (161 ms) — the
+grid's cell structure slightly concentrates cache-warm tuples, giving a 4 % edge.
+
+---
+
+### Experiment B — scaling under two density regimes
+
+**Purpose:** show that Experiment A's per-k finding manifests as a *slope change*
+when N is swept instead of k. Under constant density k stays O(1), so complexity
+classes separate as expected; under a fixed domain k grows ∝ N, so the structured
+backends lose their asymptotic advantage.
+
+![Scaling regimes](results/scaling_regimes.png)
+
+*Left: constant density (k ≈ constant) — clear separation of complexity classes.
+Right: fixed domain (k ∝ N) — structured backends converge toward O(N²).*
+
+#### Fitted complexity exponents
+
+| Backend   | Constant density | Fixed domain | Change |
+| --------- | :--------------: | :----------: | :----: |
+| Linear    | 2.03 ≈ O(N²)     | 2.04 ≈ O(N²) | +0.01  |
+| Quadtree  | 1.12 ≈ O(N log N)| 1.53         | **+0.41** |
+| Box-graph | 1.05 ≈ O(N)      | 1.61         | **+0.56** |
+
+**Linear's slope is unchanged** (2.03 → 2.04). It always does N² work; density
+is invisible to it.
+
+**Both structured backends degrade substantially.** Quadtree rises from 1.12 to
+1.53; Box-graph from 1.05 to 1.61 — a larger absolute increase than the
+quadtree's, because Box-graph has essentially no overhead when k is small, so the
+relative growth is greater when k balloons.
+
+Neither structure reaches slope 2.0 within N=50–1000 because the transition is
+gradual. The fixed-domain slopes (~1.6) sit between O(N) and O(N²), reflecting a
+mixed regime where k is already large but the N-sweep has not yet reached the
+asymptotic tail. Experiment A shows this same transition from a different angle:
+at k≈420 (roughly N/3), the quadtree speedup is already down to 1.5× — far from
+the sparse-data 15× — matching the degrading-slope picture in Experiment B.
+
+**The two experiments tell the same story from complementary viewpoints:** vary k
+at fixed N (Experiment A) or vary N under two density conditions (Experiment B).
+Both confirm that the crossover is driven by k/N, not N alone.
+
+---
+
+### Experiment C — epsilon sensitivity
+
+**Purpose:** confirm that the findings from Experiments A and B are not artefacts
+of the particular `epsilon = 0.7` chosen. The constant-density N-sweep is repeated
+at four epsilon values to verify that each backend stays in its complexity class.
+
+![Sensitivity slopes](results/sensitivity_slopes.png)
+
+*Fitted exponents per backend across ε ∈ {0.5, 0.6, 0.7, 0.8}. All four ε values
+give the same qualitative picture: Linear near O(N²), Quadtree near O(N log N),
+Box-graph near O(N).*
+
+| ε   | Linear | Quadtree | Box-graph |
+| --- | :----: | :------: | :-------: |
+| 0.5 |  2.02  |   1.14   |   1.06    |
+| 0.6 |  2.04  |   1.12   |   1.06    |
+| 0.7 |  2.02  |   1.14   |   1.07    |
+| 0.8 |  2.02  |   1.12   |   1.06    |
+
+**Slopes are stable to ±0.02 across a 60 % increase in ε.** Increasing ε raises
+the expected neighbourhood size (larger ε captures more points), but the
+constant-density design counteracts this: the domain grows proportionally so that
+the actual measured k stays bounded at O(1). The conclusions are therefore
+robust to the choice of epsilon within the tested range.
+
+#### Constant-density validation
+
+The precondition for complexity-class separation — k staying bounded as N grows —
+is verified empirically:
 
 ![Neighbourhood size](results/neighborhood_size.png)
 
-*Average neighbourhood size stays flat at ≈ 13 points across two orders of
-magnitude of N (the dip at N=100 is the degenerate single-cluster regime). This
-is the precondition that lets per-query cost reflect the data structure rather
-than a ballooning neighbourhood.*
+*Mean neighbours within ε plotted across the N-sweep. The curve is approximately
+flat, confirming the constant-density design. Without this property, all three
+backends would degrade to O(N²) and the study would only measure constant factors.*
 
-### Experimental setup
+---
 
-* **N sweep — dense and wide.** 100 → 2000 in steps of 100 (fine resolution
-  through the crossover region) plus anchors at 3000, 5000, 7500, 10000 (so the
-  asymptotic O(N²) divergence is unmistakable). 24 sizes in total.
-* **Fixed parameters.** `epsilon = 0.5`, `minPts = 5`, `cluster_std = 1.0`,
-  `cluster_spacing = 10`, `noise_fraction = 0.10`, held constant across every run
-  so we compare *algorithmic efficiency*, not clustering accuracy.
-* **Metrics**, recorded per run with `time.perf_counter`:
-  1. **initialisation time** — building the index (≈ 0 for Linear),
-  2. **query time** — the DBSCAN clustering loop, which is dominated by the range
-     queries,
-  3. **total time** — init + query.
-* **Statistics.** Each (backend, size) cell runs **1 discarded warmup + 10 timed
-  repeats**. The warmup absorbs cold-cache / lazy-import costs. Results are
-  reported as **mean ± 95 % confidence interval** using a Student-t interval
-  (appropriate for the small sample), drawn as shaded error bands.
-* **Fairness gate.** Before any timing is trusted, all three backends are
-  asserted to produce *identical* clusterings at each size. Cluster ids depend on
-  DBSCAN's visit order, so the check compares the *partition* (each cluster as a
-  set of member indices, ignoring noise), which is order-independent.
+## Discussion
 
-## Results
+### When should you use each backend?
 
-### Total time
+The results support a concrete, characterisable recommendation:
 
-![Total time](results/total_time.png)
+**Use a spatial index whenever the data has genuine cluster structure.**
+Under constant density (well-separated clusters, bounded neighbourhood size),
+Box-graph is 10–32× faster than the linear scan at N=1500 and the advantage only
+grows with N. The O(N) vs O(N²) complexity difference is not a theoretical nicety
+— it is a factor-of-30 in wall-clock time at practical dataset sizes.
 
-On linear axes the story is immediate: Linear curves upward quadratically while
-the two structured backends stay close to straight lines. CI bands are tight
-enough to be barely visible at this scale.
+**The linear scan is competitive only when k ≳ 0.6 N.** This is the regime of
+dense, few-cluster data where nearly every point is within ε of nearly every
+other — DBSCAN itself would label the whole dataset as a single cluster and the
+range query has no structure to exploit. In this regime:
+- A quadtree is the worst choice: its tree traversal becomes dead weight,
+  and it is up to 14 % *slower* than the linear scan.
+- A box-graph just barely keeps pace with the linear scan (within 4 %).
+- The linear scan is the simplest correct choice.
 
-| N      | Linear total | Quadtree total | Box-graph total |
-| ------ | ------------ | -------------- | --------------- |
-| 100    | 0.41 ms      | 0.84 ms        | 0.59 ms         |
-| 500    | 3.90 ms      | 5.88 ms        | 3.58 ms         |
-| 1000   | 11.98 ms     | 12.45 ms       | 7.20 ms         |
-| 2000   | 40.74 ms     | 26.35 ms       | 15.29 ms        |
-| 5000   | 219.6 ms     | 69.0 ms        | 36.9 ms         |
-| 10000  | 827.5 ms     | 142.1 ms       | 74.7 ms         |
+**Box-graph is the robust default.** It dominates at low density, degrades
+gracefully at high density, and is never beaten. The quadtree is the most fragile
+— strong when pruning works, but the first to lose when neighbourhoods are large.
 
-### Query time and measured complexity
+### Why Box-graph degrades more gracefully than Quadtree
 
-![Query time](results/query_time.png)
+At high k, both structures end up doing ~N distance checks per query, just like
+Linear. The question is what additional overhead they carry:
 
-On log-log axes a power law is a straight line whose slope is its exponent. The
-legend reports each backend's slope from a least-squares fit on the asymptotic
-tail (N ≥ 1000); below that, a fixed per-query overhead (the pure-Python driver
-loop and per-call numpy cost) inflates small-N times and biases the slope
-downward, so the asymptotic regime is the fair place to measure it.
+- **Box-graph:** exactly 9 dict lookups per query, O(1) regardless of k or N.
+  Total overhead over N queries: 9N — a fixed additive term.
+- **Quadtree:** a tree traversal visiting ~log N nodes per query, even when nothing
+  prunes. Total overhead: N log N — a term that grows with N.
 
-| Backend   | Measured slope | R²    | Expected exponent |
-| --------- | -------------- | ----- | ----------------- |
-| Linear    | **≈ 1.85**     | 1.000 | 2.0  (O(N²))      |
-| Quadtree  | **≈ 1.03**     | 0.999 | ~1   (O(N log N)) |
-| Box-graph | **≈ 1.02**     | 0.989 | 1.0  (O(N))       |
+This is why Box-graph stays near Linear at k ≈ N while Quadtree falls measurably
+behind. The grid is structurally closer to the brute-force scan.
 
-Linear tracks the dashed O(N²) guide; both structured backends track the dotted
-O(N log N) guide. The lines **diverge by slope**, not merely by a constant
-offset — the defining signature of a different complexity class. (Linear's 1.85
-rather than a clean 2.0 is honest: even at N=10000 a residual O(N) component — the
-Python-level DBSCAN driver loop — slightly softens the quadratic; the slope keeps
-creeping toward 2 as N grows.)
+### The fixed-domain trap
 
-### Initialisation cost
+Experiment B shows what happens when density is not controlled: the structured
+backends' slopes rise from ~1 toward 2. This is not a failure of the structures —
+it is an inherent consequence of the data design. When k grows with N, every
+backend does O(N) work per query and the total is O(N²) regardless. The spatial
+structures keep a smaller constant factor, but the *complexity class advantage*
+disappears.
 
-![Init time](results/init_time.png)
+This is why the data generation design is critical. A naïve experiment that uses a
+fixed-size domain with increasing N would conclude "all algorithms are O(N²), the
+structures just have a smaller constant" — which is true for that data but
+misleading about the algorithms. The constant-density design exposes the real
+difference.
 
-Build cost on log-log axes. Linear is effectively free (~5 µs even at N=10000).
-The grid builds in a cheap O(N) pass (~2.3 ms at N=10000). The quadtree's
-recursive pure-Python construction is the priciest (~32 ms at N=10000) and grows
-the fastest, as its O(N log N) build implies.
+### Implications for practical DBSCAN usage
 
-### Where the time goes
+1. **Profile your neighbourhood size before choosing a structure.** Compute the
+   mean number of points within ε for a sample of query points. If k/N is well
+   below 0.5, use a spatial index (preferably a grid). If k/N approaches 1.0,
+   the linear scan is simpler and no slower.
 
-![Time breakdown](results/time_breakdown.png)
+2. **The crossover is early for well-clustered data.** In the constant-density
+   regime, even at N=50 the structured backends are already 3–4× faster. There
+   is no warm-up period where the linear scan is preferable.
 
-Splitting each backend's total into build vs query (as a share, since absolute
-times span orders of magnitude):
+3. **The quadtree's pruning advantage only holds when pruning actually works.**
+   On data with large, spread-out clusters and a wide ε, most of the tree is
+   visited anyway. The box-graph's fixed 3×3 cell lookup is more predictable.
 
-* **Linear** is ~100 % query at every size — there is nothing to build.
-* **Box-graph** spends a small, roughly constant slice (~3–10 %) on its build.
-* **Quadtree** spends a *notable* ~15–23 % on its build, and this share does **not**
-  shrink with N — because its O(N log N) build is the same order as its query
-  work, build cost tracks query cost rather than vanishing beside it. This is the
-  quadtree's main weakness here and why the simpler grid wins overall.
+4. **Epsilon matters for data quality, not algorithmic ordering.** As long as ε
+   is chosen so that clusters form (k > minPts) and don't bridge (2ε < cluster gap),
+   the relative ordering of the backends is stable across ε values.
 
-### Speedup over the linear scan
-
-![Speedup](results/speedup.png)
-
-The payoff, expressed as Linear-total ÷ backend-total:
-
-* Below N ≈ 300–400 both structures sit **under** parity (slower than Linear) —
-  their build and bookkeeping overhead is not yet repaid.
-* They cross parity in the low hundreds and then accelerate away.
-* By N=10000 the grid is **≈ 11×** faster and the quadtree **≈ 5.8×** faster, and
-  both gaps keep widening because the complexity classes differ.
-
-### Crossover threshold
-
-The smallest N at which Linear's 95 % CI band for total time stops overlapping
-the best structured backend's — i.e. it becomes *statistically significantly*
-slower — is **N ≈ 500**. Concretely: at N=100 Linear is fastest (0.41 ms vs the
-grid's 0.59 ms and the quadtree's 0.84 ms); by N=500 the grid has overtaken it
-(3.58 ms vs 3.90 ms); and from there the structures pull away decisively.
+---
 
 ## Findings
 
-1. **The complexity classes separate cleanly once density is bounded.** Linear's
-   measured exponent sits near 2, both structured backends near 1 — matching
-   theory (O(N²) vs O(N log N) / O(N)). The headline result depends entirely on
-   the constant-density data design; without it, all three degrade to O(N²) and
-   the structures look like a mere constant-factor win.
+1. **Yes — the linear scan can beat a spatial index, and the crossover is
+   characterisable.** At fixed N=1500, Linear overtakes the Quadtree once the
+   average neighbourhood holds k ≳ 0.6 N points (~916 points). It reaches parity
+   with the Box-graph only at k ≈ N. Both thresholds are defined by the ratio k/N,
+   not N alone.
 
-2. **The crossover is early (~500 points).** Below it, the linear scan's zero
-   build cost and tight inner loop make it the fastest option. Above it, the
-   structures win, and the win is statistically significant (non-overlapping CIs),
-   not noise.
+2. **The mechanism is the candidate-set size.** Linear's query cost is flat in k
+   (always N comparisons); the structured backends' query cost rises with k. The
+   speedup ratio ≈ N/k — a direct consequence of the relative work each algorithm
+   does. Experiment B confirms this from the N-scaling direction: fix the domain
+   so k ∝ N and the structured backends' complexity exponents climb from ~1 toward 2.
 
-3. **Initialisation overhead is real but modest, and the grid amortises it best.**
-   The grid's build is an order of magnitude cheaper than the quadtree's and a
-   small fraction of its own runtime. The quadtree pays a persistent ~1/5 of its
-   time building — a consequence of an O(N log N) pure-Python construction — which
-   is why, despite a better theoretical query bound than brute force, it loses to
-   the structurally simpler grid across this whole range.
+3. **Box-graph is the robust choice across all density regimes.** It is the fastest
+   at every sparse setting (up to 32× over Linear at k=6) and never loses to Linear
+   even at maximum density. The quadtree is the most fragile: its tree-traversal
+   overhead becomes dead weight when pruning fails, making it the one structure
+   the linear scan can definitively beat.
 
-4. **The grid (Box-graph) is the best general choice here**, fastest at every size
-   from ~500 points up and with the lowest build cost, because its constant-time
-   3×3 cell scan does the least redundant distance work on roughly uniform-density
-   data. The quadtree would be expected to pull ahead on strongly *non-uniform*
-   data, where empty regions let its pruning shine and fixed grid cells waste
-   memory — a natural follow-up experiment.
+4. **The regime where Linear wins is also the regime where DBSCAN's premise fails.**
+   k ≳ 0.6 N means most of the dataset is within ε of most other points — the data
+   is essentially one dense mass with no separable cluster structure. A spatial
+   index exists to exploit cluster structure; when that structure is absent, brute
+   force is the right tool.
 
-5. **Methodological takeaway.** The dense sweep and confidence intervals were what
-   exposed the original fixed-domain flaw (parallel, not diverging, log-log lines)
-   and confirmed the fix. Measuring asymptotic complexity requires both a wide N
-   range *and* an experimental design that holds the per-query workload bounded.
+5. **Epsilon choice affects data quality but not the algorithmic ordering.**
+   Across ε ∈ {0.5, 0.6, 0.7, 0.8}, all three backends maintain their complexity
+   classes to within ±0.02 in fitted exponent. The conclusions are not
+   epsilon-specific.
+
+6. **Implementation fairness changed the result.** When Linear iterated raw NumPy
+   array elements (per-element C→Python cost) while structured backends used Python
+   tuples, Linear appeared uncompetitive even at k = N. Using the same shared Python
+   list for all backends revealed the true crossover and confirmed that
+   Box-graph is genuinely not beaten at any density tested.
+
+---
 
 ## Project layout
 
 ```
 spatial_algo/
-  indices.py     # LinearIndex, QuadtreeIndex, BoxGraphIndex (shared interface)
-  dbscan.py      # backend-agnostic DBSCAN
-  data.py        # constant-density make_blobs + uniform noise generator
-  benchmark.py   # timing harness, CIs, power-law fit, clustering-agreement check
-  plots.py       # all figures
-main.py          # runs the full sweep; writes results/ (CSV + PNGs) and prints
-                 # the measured exponents and the crossover threshold
+  indices.py     # LinearIndex, QuadtreeIndex, BoxGraphIndex
+                 #   — all built from a shared Python coords list
+  dbscan.py      # backend-agnostic DBSCAN (region_query returns list[int])
+  data.py        # dataset generator (constant/fixed scaling) + to_coords()
+  benchmark.py   # timing harness, Student-t CIs, empirical k measurement,
+                 #   run_density_sweep, run_benchmark, fit_power_law
+  plots.py       # all six figures
+main.py          # orchestrates Experiments A/B/C; saves results/
+conf/config.yaml # all experiment constants — single source of truth
 ```
 
 ## Running
@@ -238,8 +412,23 @@ main.py          # runs the full sweep; writes results/ (CSV + PNGs) and prints
 uv run main.py
 ```
 
-Outputs land in `results/`: `timings.csv` (mean + CI columns for every cell) and
-the eight figures referenced above. Tune the experiment via `BenchmarkConfig` in
-[`spatial_algo/benchmark.py`](spatial_algo/benchmark.py) — sweep sizes, `epsilon`,
-`minPts`, repeats, and the data density (`points_per_cluster`, `cluster_spacing`,
-`noise_fraction`).
+All outputs land in `results/`:
+
+| File | Contents |
+| ---- | -------- |
+| `density.csv` | Experiment A rows with measured k, per-backend timings |
+| `timings.csv` | Constant-density N-sweep (Experiment B baseline) |
+| `query_vs_density.png` | Headline: query time vs k at fixed N |
+| `speedup_vs_density.png` | Speedup over Linear vs k, with parity crossings |
+| `scaling_regimes.png` | Total time vs N under constant vs fixed density |
+| `sensitivity_slopes.png` | Fitted exponents across four ε values |
+| `dataset.png` | Example labelled dataset for visual context |
+| `neighborhood_size.png` | k vs N — validates the constant-density design |
+
+Tune via `conf/config.yaml` or override on the command line:
+
+```bash
+uv run main.py density.n_fixed=2000 density.repeats=20
+uv run main.py benchmark.epsilon=0.6 regimes.fixed_clusters=5
+uv run main.py 'density.cluster_std=[8.0,4.0,2.0,1.0,0.5,0.2,0.1]'
+```

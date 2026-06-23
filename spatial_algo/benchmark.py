@@ -25,7 +25,7 @@ To keep the comparison honest, every backend clusters the *same* points with the
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from numpy.typing import NDArray
@@ -33,7 +33,7 @@ from scipy import stats
 
 from spatial_algo import INDEX_BACKENDS
 from spatial_algo.dbscan import dbscan
-from spatial_algo.data import generate_dataset
+from spatial_algo.data import generate_dataset, to_coords
 
 @dataclass
 class RunResult:
@@ -50,6 +50,10 @@ class RunResult:
     n_clusters: int
     n_noise: int
     repeats: int
+    # Mean number of points within epsilon of a query point (the neighbourhood
+    # size k). Same for all backends at a given dataset; the variable that drives
+    # how the structured backends compare to the linear scan.
+    neighbourhood_size: float = 0.0
 
 
 @dataclass
@@ -63,7 +67,7 @@ class BenchmarkConfig:
     """
 
     sizes: tuple[int, ...] = field(
-        default_factory=lambda: tuple(range(100, 2001, 100)) + (3000, 5000, 7500, 10000)
+        default_factory=lambda: tuple(range(100, 2001, 100))
     )
     epsilon: float = 0.5
     minpts: int = 5
@@ -77,6 +81,10 @@ class BenchmarkConfig:
     random_state: int = 42
     backends: tuple[str, ...] = field(default_factory=lambda: tuple(INDEX_BACKENDS))
     asymptotic_min_n: int = 1000
+    # Data-scaling regime (see spatial_algo.data.generate_dataset).
+    scaling: str = "constant"
+    fixed_clusters: int = 10
+    domain_scale: float = 1.0
 
 
 def _mean_ci(samples: list[float], confidence: float) -> tuple[float, float]:
@@ -127,14 +135,54 @@ def fit_power_law(
     return float(slope), float(r2)
 
 
+def mean_neighbourhood_size(
+    coords: list[tuple[float, float]], epsilon: float, *, sample: int = 400
+) -> float:
+    """Mean number of points within ``epsilon`` of a query point (the density k).
+
+    Uses ``LinearIndex`` (the exact neighbourhood, no pruning) over an evenly
+    spaced sample of query points so it stays cheap on large clouds.
+    """
+    from spatial_algo.indices import LinearIndex
+
+    n = len(coords)
+    if n == 0:
+        return 0.0
+    index = LinearIndex(coords, epsilon)
+    step = max(1, n // sample)
+    counts = [len(index.region_query(i)) for i in range(0, n, step)]
+    return float(np.mean(counts))
+
+
+def _make_dataset(
+    cfg: BenchmarkConfig, n_points: int, random_state: int
+) -> NDArray[np.float64]:
+    """Generate a dataset from ``cfg``'s data/scaling parameters."""
+    return generate_dataset(
+        n_points,
+        points_per_cluster=cfg.points_per_cluster,
+        cluster_std=cfg.cluster_std,
+        cluster_spacing=cfg.cluster_spacing,
+        noise_fraction=cfg.noise_fraction,
+        random_state=random_state,
+        scaling=cfg.scaling,
+        fixed_clusters=cfg.fixed_clusters,
+        domain_scale=cfg.domain_scale,
+    )
+
+
 def _time_single(
-    backend: str, points: NDArray[np.float64], cfg: BenchmarkConfig
+    backend: str, coords: list[tuple[float, float]], cfg: BenchmarkConfig
 ) -> tuple[float, float, NDArray[np.intp]]:
-    """One build + cluster pass; returns (init_time, query_time, labels)."""
+    """One build + cluster pass over a shared coord list; returns timings + labels.
+
+    ``coords`` is the pre-built Python list (data loading is untimed), so the
+    init timing captures only structure-specific build work.
+    """
     index_cls = INDEX_BACKENDS[backend]
 
     start = time.perf_counter()
-    index = index_cls(points, cfg.epsilon)
+    index = index_cls(coords, cfg.epsilon)
     init_time = time.perf_counter() - start
 
     start = time.perf_counter()
@@ -164,36 +212,39 @@ def run_size(
 ) -> tuple[RunResult, frozenset[frozenset[int]]]:
     """Benchmark one backend at one size; also return its clustering signature.
 
-    Timings are the mean over ``cfg.repeats`` runs (after ``cfg.warmup`` discarded
-    runs), each reported with a 95% CI half-width.
+    Each timed repeat uses an independently generated dataset (seed =
+    ``cfg.random_state + i``), so the 95% CIs capture both timing noise *and*
+    between-dataset variance.  Repeat i=0 uses ``cfg.random_state`` itself, which
+    is the same base seed for every backend at this N — that result doubles as the
+    correctness reference with no extra untimed run required.
+
+    Warmup runs use the base-seed dataset to avoid cold-cache effects without
+    introducing an extra dataset.
     """
-    points = generate_dataset(
-        n_points,
-        points_per_cluster=cfg.points_per_cluster,
-        cluster_std=cfg.cluster_std,
-        cluster_spacing=cfg.cluster_spacing,
-        noise_fraction=cfg.noise_fraction,
-        random_state=cfg.random_state,
-    )
+    # Data loading (numpy -> shared Python coord list) is untimed input prep.
+    base_coords = to_coords(_make_dataset(cfg, n_points, cfg.random_state))
+    k = mean_neighbourhood_size(base_coords, cfg.epsilon)
 
     for _ in range(cfg.warmup):
-        _time_single(backend, points, cfg)
+        _time_single(backend, base_coords, cfg)
 
     init_times: list[float] = []
     query_times: list[float] = []
     total_times: list[float] = []
-    last_labels: NDArray[np.intp] | None = None
+    ref_labels: NDArray[np.intp] | None = None  # from i=0 (base seed), used for correctness
 
-    for _ in range(cfg.repeats):
-        init_time, query_time, labels = _time_single(backend, points, cfg)
+    for i in range(cfg.repeats):
+        coords = to_coords(_make_dataset(cfg, n_points, cfg.random_state + i))
+        init_time, query_time, labels = _time_single(backend, coords, cfg)
         init_times.append(init_time)
         query_times.append(query_time)
         total_times.append(init_time + query_time)
-        last_labels = labels
+        if i == 0:
+            ref_labels = labels
 
-    assert last_labels is not None
-    n_clusters = int(last_labels.max()) if last_labels.size and last_labels.max() > 0 else 0
-    n_noise = int(np.count_nonzero(last_labels < 0))
+    assert ref_labels is not None
+    n_clusters = int(ref_labels.max()) if ref_labels.size and ref_labels.max() > 0 else 0
+    n_noise = int(np.count_nonzero(ref_labels < 0))
 
     init_mean, init_ci = _mean_ci(init_times, cfg.confidence)
     query_mean, query_ci = _mean_ci(query_times, cfg.confidence)
@@ -211,8 +262,9 @@ def run_size(
         n_clusters=n_clusters,
         n_noise=n_noise,
         repeats=cfg.repeats,
+        neighbourhood_size=k,
     )
-    return result, _clustering_signature(last_labels)
+    return result, _clustering_signature(ref_labels)
 
 
 def run_benchmark(
@@ -250,6 +302,57 @@ def run_benchmark(
                     f"query={result.query_time * 1e3:9.3f}±{result.query_ci * 1e3:6.3f} ms  "
                     f"total={result.total_time * 1e3:9.3f} ms  "
                     f"(clusters={result.n_clusters}, noise={result.n_noise})"
+                )
+
+    return results
+
+
+def run_density_sweep(
+    cfg: BenchmarkConfig,
+    n_fixed: int,
+    cluster_stds: tuple[float, ...],
+    *,
+    verbose: bool = True,
+) -> list[RunResult]:
+    """Sweep neighbourhood density at a fixed N by varying ``cluster_std``.
+
+    N is held at ``n_fixed`` in a single Gaussian blob (``scaling="fixed"`` with
+    ``cfg.fixed_clusters`` — typically 1). Shrinking ``cluster_std`` tightens the
+    blob so the measured neighbourhood size k rises from a small value up toward N
+    (once the spread drops below ε, every point sees essentially all the others).
+    Each (backend, std) cell is timed with the same machinery as ``run_size`` and
+    carries its measured k, so downstream plots can use k as the x-axis.
+
+    The clustering-agreement gate runs at every density, as in ``run_benchmark``.
+    """
+    results: list[RunResult] = []
+
+    for std in cluster_stds:
+        cell_cfg = replace(cfg, scaling="fixed", cluster_std=float(std))
+
+        signature: frozenset[frozenset[int]] | None = None
+        k_seen: float | None = None
+        for backend in cfg.backends:
+            result, sig = run_size(backend, n_fixed, cell_cfg)
+            results.append(result)
+            k_seen = result.neighbourhood_size
+
+            if signature is None:
+                signature = sig
+            elif sig != signature:
+                raise AssertionError(
+                    f"{backend} disagrees with the other backends at "
+                    f"cluster_std={std}"
+                )
+
+        if verbose and k_seen is not None:
+            print(f"\n=== cluster_std = {std}  (k ≈ {k_seen:.1f}) ===")
+            for r in results[-len(cfg.backends):]:
+                print(
+                    f"  {r.backend:10s} "
+                    f"query={r.query_time * 1e3:9.3f}±{r.query_ci * 1e3:6.3f} ms  "
+                    f"total={r.total_time * 1e3:9.3f} ms  "
+                    f"(clusters={r.n_clusters}, noise={r.n_noise})"
                 )
 
     return results

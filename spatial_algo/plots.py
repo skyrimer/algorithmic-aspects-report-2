@@ -36,7 +36,7 @@ from spatial_algo.benchmark import (  # noqa: E402
     RunResult,
     fit_power_law,
 )
-from spatial_algo.data import generate_dataset  # noqa: E402
+from spatial_algo.data import generate_dataset, to_coords  # noqa: E402
 from spatial_algo.dbscan import NOISE, dbscan  # noqa: E402
 from spatial_algo.indices import LinearIndex  # noqa: E402
 
@@ -84,100 +84,11 @@ def _series(rows: list[RunResult], attr: str, ci_attr: str):
     return xs, ys, ys - ci, ys + ci
 
 
-def plot_total_time(results: list[RunResult], out_dir: Path) -> Path:
-    grouped = _group_by_backend(results)
-    fig, ax = plt.subplots(figsize=(8, 5))
-    for backend, rows in grouped.items():
-        xs, ys, lo, hi = _series(rows, "total_time", "total_ci")
-        color = _COLORS.get(backend, "#555555")
-        ax.plot(xs, ys, label=backend, **_style(backend))
-        ax.fill_between(xs, lo, hi, color=color, alpha=0.2, linewidth=0)
-
-    ax.set_xlabel("Number of points (N)")
-    ax.set_ylabel("Total time (s)")
-    ax.set_title("DBSCAN total time vs dataset size (mean ± 95% CI)")
-    ax.legend()
-    ax.grid(True, alpha=0.3)
-    return _save(fig, out_dir / "total_time.png")
-
-
-def plot_query_time(
-    results: list[RunResult], out_dir: Path, *, min_n: int = 1000
-) -> Path:
-    """Query time on log-log axes with CI bands, guide lines, and fitted slopes.
-
-    On log-log axes a power law is a straight line whose slope is its exponent,
-    so the linear backend (slope ~2) and the structured backends (slope ~1)
-    separate visually. The legend reports each backend's least-squares slope, and
-    dashed guides anchor the expected O(N^2) / O(N log N) shapes.
-    """
-    grouped = _group_by_backend(results)
-    fig, ax = plt.subplots(figsize=(8, 5))
-    for backend, rows in grouped.items():
-        xs, ys, lo, hi = _series(rows, "query_time", "query_ci")
-        slope, r2 = fit_power_law(xs, ys, min_n=min_n)
-        color = _COLORS.get(backend, "#555555")
-        label = f"{backend} (slope≈{slope:.2f}, R²={r2:.3f})"
-        ax.plot(xs, ys, label=label, **_style(backend))
-        ax.fill_between(
-            xs, np.clip(lo, _LOG_FLOOR, None), hi, color=color, alpha=0.2, linewidth=0
-        )
-
-    # Anchor reference curves to the Linear backend's smallest point so they sit
-    # alongside the measured data rather than at an arbitrary offset.
-    linear = grouped.get("Linear")
-    if linear:
-        n0 = linear[0].n_points
-        t0 = linear[0].query_time
-        ns = np.array([r.n_points for r in linear], dtype=float)
-        if t0 > 0:
-            quad = t0 * (ns / n0) ** 2
-            nlogn = t0 * (ns * np.log2(ns)) / (n0 * np.log2(n0))
-            ax.plot(ns, quad, "k--", alpha=0.5, linewidth=1, label="O(N²) ref")
-            ax.plot(ns, nlogn, "k:", alpha=0.6, linewidth=1, label="O(N log N) ref")
-
-    ax.set_xscale("log")
-    ax.set_yscale("log")
-    ax.set_xlabel("Number of points (N)")
-    ax.set_ylabel("Query time (s)")
-    ax.set_title("DBSCAN query time vs dataset size (log-log, mean ± 95% CI)")
-    ax.legend(fontsize=8)
-    ax.grid(True, which="both", alpha=0.3)
-    return _save(fig, out_dir / "query_time.png")
-
-
-def plot_init_time(results: list[RunResult], out_dir: Path) -> Path:
-    """Build (initialisation) time vs N as lines with CI bands, on a log-y axis.
-
-    A line chart (not bars) because the sweep has many sizes; log-y because the
-    three backends' build costs span several orders of magnitude.
-    """
-    grouped = _group_by_backend(results)
-    fig, ax = plt.subplots(figsize=(8, 5))
-    for backend, rows in grouped.items():
-        xs, ys, lo, hi = _series(rows, "init_time", "init_ci")
-        ys_ms, lo_ms, hi_ms = ys * 1e3, lo * 1e3, hi * 1e3  # seconds -> ms
-        color = _COLORS.get(backend, "#555555")
-        ax.plot(xs, ys_ms, label=backend, **_style(backend))
-        ax.fill_between(
-            xs, np.clip(lo_ms, _LOG_FLOOR, None), hi_ms, color=color, alpha=0.2, linewidth=0
-        )
-
-    ax.set_xscale("log")
-    ax.set_yscale("log")
-    ax.set_xlabel("Number of points (N)")
-    ax.set_ylabel("Initialisation time (ms)")
-    ax.set_title("Index build (initialisation) time vs dataset size (log-log)")
-    ax.legend()
-    ax.grid(True, which="both", alpha=0.3)
-    return _save(fig, out_dir / "init_time.png")
-
-
 def plot_dataset(
     points: np.ndarray, epsilon: float, minpts: int, out_dir: Path
 ) -> Path:
     """Scatter one dataset coloured by DBSCAN cluster, for report context."""
-    labels = dbscan(LinearIndex(points, epsilon), minpts)
+    labels = dbscan(LinearIndex(to_coords(points), epsilon), minpts)
     fig, ax = plt.subplots(figsize=(7, 6))
 
     noise_mask = labels == NOISE
@@ -197,131 +108,13 @@ def plot_dataset(
         s=12,
     )
     ax.set_title(
-        f"Example dataset (N={len(points)}, eps={epsilon}, minPts={minpts})"
+        f"DBSCAN output: {len(points)} points, ε = {epsilon}, minPts = {minpts}\n"
+        "(colours = cluster labels, grey = noise / unclustered points)"
     )
     ax.set_xlabel("x")
     ax.set_ylabel("y")
     ax.legend(loc="upper right")
     return _save(fig, out_dir / "dataset.png")
-
-
-def plot_time_breakdown(
-    results: list[RunResult], out_dir: Path, sizes: list[int] | None = None
-) -> Path:
-    """Share of total time spent on initialisation vs query, per backend.
-
-    Absolute times span orders of magnitude (Linear's query dwarfs everything),
-    which would squash the interesting part; showing the *fraction* of each
-    backend's own total keeps it legible at every size. The takeaways:
-
-    * Linear is ~100% query at every size -- there is no structure to build.
-    * The grid's build is a small, roughly constant slice (~3-10%); construction
-      is a cheap O(N) pass.
-    * The quadtree spends a *notable* share on its build (~15-23%) that does not
-      shrink with N, because the recursive pure-Python construction is O(N log N)
-      -- the same order as its query work -- so build cost tracks query cost
-      rather than vanishing beside it.
-    """
-    grouped = _group_by_backend(results)
-    backends = list(grouped)
-    all_sizes = sorted({r.n_points for r in results})
-    if sizes is None:
-        # A readable spread spanning the sweep on a roughly log scale.
-        wanted = [100, 300, 1000, 3000, 10000]
-        sizes = [s for s in wanted if s in all_sizes] or all_sizes
-
-    x = np.arange(len(sizes))
-    width = 0.8 / max(len(backends), 1)
-
-    fig, ax = plt.subplots(figsize=(9, 5))
-    for k, backend in enumerate(backends):
-        by_size = {r.n_points: r for r in grouped[backend]}
-        init_pct, query_pct = [], []
-        for s in sizes:
-            r = by_size.get(s)
-            total = (r.total_time if r else 0.0) or 1.0
-            init_pct.append((r.init_time / total * 100.0) if r else 0.0)
-            query_pct.append((r.query_time / total * 100.0) if r else 0.0)
-        offset = (k - (len(backends) - 1) / 2) * width
-        color = _COLORS.get(backend, "#555555")
-        ax.bar(x + offset, init_pct, width, color=color, alpha=0.45,
-               label=f"{backend} init")
-        ax.bar(x + offset, query_pct, width, bottom=init_pct, color=color,
-               label=f"{backend} query")
-
-    ax.set_xticks(x)
-    ax.set_xticklabels([str(s) for s in sizes])
-    ax.set_ylim(0, 100)
-    ax.set_xlabel("Number of points (N)")
-    ax.set_ylabel("Share of total time (%)")
-    ax.set_title("Where time goes: initialisation vs query (share of total)")
-    ax.legend(fontsize=8, ncol=len(backends))
-    ax.grid(True, axis="y", alpha=0.3)
-    return _save(fig, out_dir / "time_breakdown.png")
-
-
-def plot_speedup(results: list[RunResult], out_dir: Path) -> Path:
-    """Speedup of each structured backend over Linear (Linear total / backend total).
-
-    Directly answers "how much is the structure worth?": a value of 1 means
-    parity, and the curve rising with N is the data-structure advantage growing.
-    """
-    grouped = _group_by_backend(results)
-    linear = {r.n_points: r.total_time for r in grouped.get("Linear", [])}
-
-    fig, ax = plt.subplots(figsize=(8, 5))
-    for backend, rows in grouped.items():
-        if backend == "Linear":
-            continue
-        xs = [r.n_points for r in rows if r.n_points in linear]
-        ys = [linear[r.n_points] / r.total_time for r in rows if r.n_points in linear]
-        ax.plot(xs, ys, label=backend, **_style(backend))
-
-    ax.axhline(1.0, color="black", linewidth=1, linestyle="--", alpha=0.6,
-               label="parity with Linear")
-    ax.set_xscale("log")
-    ax.set_xlabel("Number of points (N)")
-    ax.set_ylabel("Speedup over Linear (×)")
-    ax.set_title("How many times faster than the linear scan (total time)")
-    ax.legend()
-    ax.grid(True, which="both", alpha=0.3)
-    return _save(fig, out_dir / "speedup.png")
-
-
-def plot_dataset_scaling(
-    cfg: BenchmarkConfig, out_dir: Path, sizes: list[int] | None = None
-) -> Path:
-    """Three datasets side by side to show the domain grows but density does not.
-
-    Axes share equal aspect and the same data-units-per-inch is implied by the
-    matched panel size, so the visual point is direct: bigger N spreads more
-    clusters over a larger area at the *same* local density.
-    """
-    if sizes is None:
-        sizes = [500, 2000, 10000]
-
-    fig, axes = plt.subplots(1, len(sizes), figsize=(5 * len(sizes), 5))
-    if len(sizes) == 1:
-        axes = [axes]
-
-    for ax, n_points in zip(axes, sizes):
-        points = _dataset_from_cfg(cfg, n_points)
-        labels = dbscan(LinearIndex(points, cfg.epsilon), cfg.minpts)
-        noise_mask = labels == NOISE
-        ax.scatter(points[noise_mask, 0], points[noise_mask, 1],
-                   c="lightgray", s=6)
-        clustered = points[~noise_mask]
-        ax.scatter(clustered[:, 0], clustered[:, 1],
-                   c=labels[~noise_mask], cmap="tab20", s=8)
-        n_clusters = int(labels.max()) if labels.size and labels.max() > 0 else 0
-        ax.set_title(f"N = {n_points}  ({n_clusters} clusters)")
-        ax.set_aspect("equal")
-        ax.set_xlabel("x")
-    axes[0].set_ylabel("y")
-    fig.suptitle(
-        "Constant-density scaling: domain area grows ∝ N, local density fixed"
-    )
-    return _save(fig, out_dir / "dataset_scaling.png")
 
 
 def plot_neighborhood_size(
@@ -340,11 +133,11 @@ def plot_neighborhood_size(
     his: list[float] = []
     for n_points in sizes:
         points = _dataset_from_cfg(cfg, n_points)
-        index = LinearIndex(points, cfg.epsilon)
+        index = LinearIndex(to_coords(points), cfg.epsilon)
         n = points.shape[0]
         step = max(1, n // sample)
         counts = np.array(
-            [index.region_query(i).size for i in range(0, n, step)], dtype=float
+            [len(index.region_query(i)) for i in range(0, n, step)], dtype=float
         )
         means.append(float(counts.mean()))
         los.append(float(np.percentile(counts, 10)))
@@ -358,14 +151,221 @@ def plot_neighborhood_size(
     overall = float(np.mean(means))
     ax.axhline(overall, color="black", linestyle="--", linewidth=1, alpha=0.6,
                label=f"overall mean ≈ {overall:.1f}")
-    ax.set_xscale("log")
     ax.set_xlabel("Number of points (N)")
     ax.set_ylabel("Points within ε of a query point")
     ax.set_ylim(bottom=0)
-    ax.set_title("Neighbourhood size stays ~constant as N grows")
+    ax.set_title(
+        "Constant-density design holds: average neighbourhood size k stays flat as N grows\n"
+        "This keeps per-query work O(1) and lets the three complexity classes stay separate"
+    )
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+    return _save(fig, out_dir / "neighborhood_size.png")
+
+
+def plot_sensitivity_slopes(
+    slopes_by_epsilon: dict[float, dict[str, float]],
+    backends: list[str],
+    out_dir: Path,
+) -> Path:
+    """Grouped bar chart of measured query-time complexity slopes across ε values.
+
+    Each group of bars is one backend; each bar within the group is one epsilon
+    value.  Reference lines at slope=1.0 (O(N)) and slope=2.0 (O(N²)) let the
+    reader see how tightly each backend tracks its expected complexity class
+    regardless of which epsilon was used.
+    """
+    epsilons = sorted(slopes_by_epsilon)
+    n_eps = len(epsilons)
+    x = np.arange(len(backends))
+    width = 0.75 / max(n_eps, 1)
+    # One distinct colour per ε, sampled from a sequential map so the ordering
+    # low→high ε reads as light→dark.
+    cmap = plt.get_cmap("viridis")
+    eps_colors = [cmap(t) for t in np.linspace(0.12, 0.88, max(n_eps, 1))]
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    for k, eps in enumerate(epsilons):
+        slopes = [slopes_by_epsilon[eps].get(b, float("nan")) for b in backends]
+        offset = (k - (n_eps - 1) / 2.0) * width
+        ax.bar(x + offset, slopes, width, label=f"ε = {eps}", color=eps_colors[k],
+               alpha=0.95, edgecolor="white", linewidth=0.5)
+
+    ax.axhline(2.0, color="gray", linestyle="--", linewidth=1.2, alpha=0.7,
+               label="O(N²) reference (slope = 2)")
+    ax.axhline(1.0, color="gray", linestyle=":",  linewidth=1.2, alpha=0.7,
+               label="O(N) reference (slope = 1)")
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(backends)
+    ax.set_ylim(0, 2.6)
+    ax.set_ylabel("Fitted query-time scaling exponent (T ∝ N^slope)")
+    ax.set_title(
+        "Each backend keeps its complexity class as ε varies\n"
+        "Linear stays ≈ O(N²); quadtree and box-graph stay ≈ O(N) at every ε"
+    )
+    ax.legend(fontsize=9, ncol=2)
+    ax.grid(True, axis="y", alpha=0.3)
+    return _save(fig, out_dir / "sensitivity_slopes.png")
+
+
+def _density_series(rows: list[RunResult], attr: str, ci_attr: str):
+    """Extract (k, mean, lower, upper) arrays sorted by neighbourhood size k."""
+    rows = sorted(rows, key=lambda r: r.neighbourhood_size)
+    ks = np.array([r.neighbourhood_size for r in rows], dtype=float)
+    ys = np.array([getattr(r, attr) for r in rows], dtype=float)
+    ci = np.array([getattr(r, ci_attr) for r in rows], dtype=float)
+    return ks, ys, ys - ci, ys + ci
+
+
+def density_crossings(
+    density_results: list[RunResult],
+) -> dict[str, dict[str, float | None]]:
+    """For each structured backend, find the neighbourhood size k at which Linear
+    reaches *parity* (CIs touch) and at which Linear becomes *faster*.
+
+    Returns ``{backend: {"parity_k": k|None, "faster_k": k|None}}`` using total
+    time. ``None`` means the crossing is not reached within the swept range.
+    """
+    grouped = _group_by_backend(density_results)
+    linear = {r.neighbourhood_size: r for r in grouped.get("Linear", [])}
+    out: dict[str, dict[str, float | None]] = {}
+    for backend, rows in grouped.items():
+        if backend == "Linear":
+            continue
+        parity_k: float | None = None
+        faster_k: float | None = None
+        for r in sorted(rows, key=lambda r: r.neighbourhood_size):
+            lin = linear.get(r.neighbourhood_size)
+            if lin is None:
+                continue
+            # Parity: Linear no longer significantly slower (CI bands overlap).
+            if parity_k is None and lin.total_time - lin.total_ci <= r.total_time + r.total_ci:
+                parity_k = r.neighbourhood_size
+            # Faster: Linear's mean total drops below the structure's.
+            if faster_k is None and lin.total_time < r.total_time:
+                faster_k = r.neighbourhood_size
+        out[backend] = {"parity_k": parity_k, "faster_k": faster_k}
+    return out
+
+
+def plot_query_vs_density(
+    density_results: list[RunResult], out_dir: Path, n_fixed: int
+) -> Path:
+    """Query time vs neighbourhood size k (log-log), at fixed N — the headline.
+
+    Linear's query cost is flat in k (it always scans all N points), while the
+    structured backends' cost rises with the candidate set k. Where the curves
+    meet is where the spatial index stops paying off.
+    """
+    grouped = _group_by_backend(density_results)
+    fig, ax = plt.subplots(figsize=(8, 5))
+    for backend, rows in grouped.items():
+        ks, ys, lo, hi = _density_series(rows, "query_time", "query_ci")
+        ys_ms, lo_ms, hi_ms = ys * 1e3, lo * 1e3, hi * 1e3
+        color = _COLORS.get(backend, "#555555")
+        ax.plot(ks, ys_ms, label=backend, **_style(backend))
+        ax.fill_between(ks, np.clip(lo_ms, _LOG_FLOOR, None), hi_ms,
+                        color=color, alpha=0.2, linewidth=0)
+
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlabel("Neighbourhood size k (mean points within ε)")
+    ax.set_ylabel("Query time (ms)")
+    ax.set_title(
+        f"Linear query time is flat in k; structured backends slow as neighbourhoods grow\n"
+        f"N = {n_fixed} fixed, DBSCAN query time (mean ± 95% CI)"
+    )
     ax.legend()
     ax.grid(True, which="both", alpha=0.3)
-    return _save(fig, out_dir / "neighborhood_size.png")
+    return _save(fig, out_dir / "query_vs_density.png")
+
+
+def plot_speedup_vs_density(
+    density_results: list[RunResult], out_dir: Path, n_fixed: int
+) -> Path:
+    """Speedup of each structured backend over Linear vs neighbourhood size k.
+
+    A value above 1 means the structure is still worth it; crossing 1.0 is where
+    Linear reaches parity, and below 1.0 Linear is outright faster. Annotates
+    both crossings per backend.
+    """
+    grouped = _group_by_backend(density_results)
+    linear = {r.neighbourhood_size: r.total_time for r in grouped.get("Linear", [])}
+    crossings = density_crossings(density_results)
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    for backend, rows in grouped.items():
+        if backend == "Linear":
+            continue
+        rows = sorted(rows, key=lambda r: r.neighbourhood_size)
+        ks = [r.neighbourhood_size for r in rows if r.neighbourhood_size in linear]
+        ys = [linear[r.neighbourhood_size] / r.total_time
+              for r in rows if r.neighbourhood_size in linear]
+        ax.plot(ks, ys, label=backend, **_style(backend))
+
+        parity = crossings.get(backend, {}).get("parity_k")
+        if parity is not None:
+            ax.axvline(parity, color=_COLORS.get(backend, "#555"),
+                       linestyle=":", linewidth=1, alpha=0.6)
+
+    ax.axhline(1.0, color="black", linewidth=1, linestyle="--", alpha=0.6,
+               label="parity with Linear")
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlabel("Neighbourhood size k (mean points within ε)")
+    ax.set_ylabel("Speedup over Linear (×, total time)")
+    ax.set_title(
+        f"Speedup over the linear scan falls from ~30× to parity as neighbourhoods fill\n"
+        f"N = {n_fixed}; dotted verticals = k where each structure reaches parity with Linear"
+    )
+    ax.legend(loc="upper right")
+    ax.grid(True, which="both", alpha=0.3)
+    return _save(fig, out_dir / "speedup_vs_density.png")
+
+
+def plot_scaling_regimes(
+    results_by_scaling: dict[str, list[RunResult]],
+    out_dir: Path,
+    *,
+    min_n: int = 100,
+) -> Path:
+    """Total time vs N under each scaling regime, side by side, with fitted slopes.
+
+    Under ``constant`` density the complexity classes separate (Linear ~O(N²),
+    structures ~O(N)); under ``fixed`` domain the neighbourhood balloons ∝ N and
+    all three collapse toward O(N²), so the structures keep only a constant-factor
+    edge — or lose it to Linear's tighter loop.
+    """
+    modes = list(results_by_scaling)
+    fig, axes = plt.subplots(1, len(modes), figsize=(8 * len(modes), 5), squeeze=False)
+    titles = {
+        "constant": "Constant density (k ≈ const)\nLinear ≈ O(N²) vs structures ≈ O(N) — complexity classes separate",
+        "fixed":    "Fixed domain (k ∝ N)\nAll backends converge toward O(N²) — structures lose their asymptotic edge",
+    }
+
+    for ax, mode in zip(axes[0], modes):
+        grouped = _group_by_backend(results_by_scaling[mode])
+        for backend, rows in grouped.items():
+            xs, ys, lo, hi = _series(rows, "total_time", "total_ci")
+            ys_ms = ys * 1e3
+            slope, r2 = fit_power_law(xs, ys, min_n=min_n)
+            color = _COLORS.get(backend, "#555555")
+            ax.plot(xs, ys_ms, label=f"{backend} (slope≈{slope:.2f})", **_style(backend))
+            ax.fill_between(xs, np.clip(lo * 1e3, _LOG_FLOOR, None), hi * 1e3,
+                            color=color, alpha=0.2, linewidth=0)
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_xlabel("Number of points (N)")
+        ax.set_title(titles.get(mode, mode))
+        ax.legend(fontsize=8)
+        ax.grid(True, which="both", alpha=0.3)
+    axes[0][0].set_ylabel("Total time (ms)")
+    fig.suptitle(
+        "Constant density keeps complexity classes separate; growing density collapses them",
+        fontsize=11,
+    )
+    return _save(fig, out_dir / "scaling_regimes.png")
 
 
 def _save(fig: plt.Figure, path: Path) -> Path:

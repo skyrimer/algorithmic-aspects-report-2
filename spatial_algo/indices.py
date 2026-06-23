@@ -9,14 +9,25 @@ A query returns the indices of all points within Euclidean distance ``epsilon``
 of the query point, *including the query point itself* -- this is the standard
 DBSCAN neighbourhood, so a core point needs ``minpts`` neighbours counting
 itself.
+
+Every backend receives the point cloud as the **same** plain Python list of
+``(x, y)`` tuples (built once, outside any index, from the raw array). Sharing
+that representation means all three pay the *identical* per-element access cost in
+their distance loops, so a timing difference reflects only the data structure --
+not NumPy-vs-list indexing speed. Distance computation is pure Python throughout.
+
+Build costs (the only structure-specific work, measured as init time):
+  - LinearIndex   -- O(1): keeps a reference to the shared list; builds nothing.
+  - BoxGraphIndex -- O(N): builds the uniform grid.
+  - QuadtreeIndex -- O(N log N): builds the tree.
 """
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 
-import numpy as np
-from numpy.typing import NDArray
+Coords = list[tuple[float, float]]
 
 
 class SpatialIndex(ABC):
@@ -24,21 +35,20 @@ class SpatialIndex(ABC):
 
     Parameters
     ----------
-    points:
-        ``(N, 2)`` array of 2D coordinates. Stored by reference; callers should
-        not mutate it after building an index.
+    coords:
+        Shared ``list`` of ``(x, y)`` tuples. Stored by reference; the base class
+        does no further work so that LinearIndex truly pays O(1) to initialise.
     epsilon:
-        Neighbourhood radius. Some backends (the grid) bake this into their
-        structure, so it is fixed at construction time.
+        Neighbourhood radius fixed at construction time.
     """
 
-    def __init__(self, points: NDArray[np.float64], epsilon: float) -> None:
-        self.points = np.ascontiguousarray(points, dtype=np.float64)
+    def __init__(self, coords: Coords, epsilon: float) -> None:
+        self.coords = coords          # shared list reference — O(1), no copy
         self.epsilon = float(epsilon)
-        self.n = self.points.shape[0]
+        self.n = len(coords)
 
     @abstractmethod
-    def region_query(self, i: int) -> NDArray[np.intp]:
+    def region_query(self, i: int) -> list[int]:
         """Return indices of all points within ``epsilon`` of point ``i``.
 
         The result includes ``i`` itself.
@@ -47,19 +57,24 @@ class SpatialIndex(ABC):
 
 
 class LinearIndex(SpatialIndex):
-    """Brute-force backend: compare the query point against every other point.
+    """Brute-force O(N²) backend.
 
-    Initialisation is essentially free (we only keep a reference to the points),
-    which is exactly the baseline the assignment wants -- zero overhead up front,
-    but an O(N) cost on every query, giving O(N^2) overall.
+    Initialisation is O(1): it keeps a reference to the shared coordinate list and
+    builds no structure at all. Every query then walks the full list with a
+    pure-Python loop, so the total cost over N queries is O(N²).
     """
 
-    def region_query(self, i: int) -> NDArray[np.intp]:
-        # Squared distances avoid a sqrt over the whole array; we compare
-        # against epsilon^2 instead.
-        deltas = self.points - self.points[i]
-        sq_dist = np.einsum("ij,ij->i", deltas, deltas)
-        return np.nonzero(sq_dist <= self.epsilon * self.epsilon)[0]
+    def region_query(self, i: int) -> list[int]:
+        coords = self.coords
+        qx, qy = coords[i]
+        eps2 = self.epsilon * self.epsilon
+        result = []
+        for j, (px, py) in enumerate(coords):
+            dx = px - qx
+            dy = py - qy
+            if dx * dx + dy * dy <= eps2:
+                result.append(j)
+        return result
 
 
 class _QuadNode:
@@ -72,7 +87,6 @@ class _QuadNode:
         self.y0 = y0
         self.x1 = x1
         self.y1 = y1
-        # Point indices held directly in this node (only leaves keep these).
         self.indices: list[int] | None = []
         self.children: list[_QuadNode] | None = None
 
@@ -80,53 +94,43 @@ class _QuadNode:
 class QuadtreeIndex(SpatialIndex):
     """Point quadtree: recursively split space into four quadrants.
 
-    A leaf splits once it holds more than ``capacity`` points (and the node is
-    still larger than ``min_cell``, which stops infinite recursion when many
-    points coincide). A range query walks the tree, pruning any quadrant whose
-    bounding box cannot intersect the epsilon query box, then refines the
-    surviving candidates by true Euclidean distance.
-
-    Build cost is roughly O(N log N) for well-spread data; queries are O(log N)
-    plus the handful of points that survive pruning.
+    Build cost is O(N log N) for well-spread data. Queries are O(log N) plus the
+    handful of candidates that survive bounding-box pruning, refined by a
+    pure-Python distance loop.
     """
 
     def __init__(
         self,
-        points: NDArray[np.float64],
+        coords: Coords,
         epsilon: float,
         capacity: int = 16,
         min_cell: float | None = None,
     ) -> None:
-        super().__init__(points, epsilon)
+        super().__init__(coords, epsilon)
         self.capacity = capacity
-        # Below this cell size we stop subdividing to avoid pathological depth
-        # when points are (near-)coincident. Default to a fraction of epsilon.
         self.min_cell = epsilon / 8.0 if min_cell is None else min_cell
 
         if self.n == 0:
             self.root = _QuadNode(0.0, 0.0, 0.0, 0.0)
             return
 
-        # Pad the bounding box slightly so points on the max edge fall inside.
-        xs, ys = self.points[:, 0], self.points[:, 1]
-        pad = 1e-9 + 0.0
+        xs = [p[0] for p in self.coords]
+        ys = [p[1] for p in self.coords]
+        pad = 1e-9
         self.root = _QuadNode(
-            float(xs.min()) - pad,
-            float(ys.min()) - pad,
-            float(xs.max()) + pad,
-            float(ys.max()) + pad,
+            min(xs) - pad,
+            min(ys) - pad,
+            max(xs) + pad,
+            max(ys) + pad,
         )
         for idx in range(self.n):
             self._insert(self.root, idx)
 
     def _insert(self, node: _QuadNode, idx: int) -> None:
-        # Descend to the correct leaf iteratively to keep the call stack flat.
         while node.children is not None:
             node = self._child_for(node, idx)
-
         assert node.indices is not None
         node.indices.append(idx)
-
         width = node.x1 - node.x0
         if len(node.indices) > self.capacity and width > self.min_cell:
             self._subdivide(node)
@@ -135,8 +139,7 @@ class QuadtreeIndex(SpatialIndex):
         assert node.children is not None
         midx = 0.5 * (node.x0 + node.x1)
         midy = 0.5 * (node.y0 + node.y1)
-        px, py = self.points[idx]
-        # children order: 0=SW, 1=SE, 2=NW, 3=NE
+        px, py = self.coords[idx]
         east = px >= midx
         north = py >= midy
         return node.children[(2 if north else 0) + (1 if east else 0)]
@@ -155,16 +158,17 @@ class QuadtreeIndex(SpatialIndex):
         for idx in held:
             self._insert(self._child_for(node, idx), idx)
 
-    def region_query(self, i: int) -> NDArray[np.intp]:
-        px, py = self.points[i]
+    def region_query(self, i: int) -> list[int]:
+        coords = self.coords
+        qx, qy = coords[i]
         eps = self.epsilon
-        qx0, qy0, qx1, qy1 = px - eps, py - eps, px + eps, py + eps
+        eps2 = eps * eps
+        qx0, qy0, qx1, qy1 = qx - eps, qy - eps, qx + eps, qy + eps
 
         candidates: list[int] = []
         stack: list[_QuadNode] = [self.root]
         while stack:
             node = stack.pop()
-            # Prune: skip nodes whose box does not overlap the query box.
             if node.x1 < qx0 or node.x0 > qx1 or node.y1 < qy0 or node.y0 > qy1:
                 continue
             if node.children is not None:
@@ -172,45 +176,54 @@ class QuadtreeIndex(SpatialIndex):
             elif node.indices:
                 candidates.extend(node.indices)
 
-        if not candidates:
-            return np.empty(0, dtype=np.intp)
-
-        cand = np.asarray(candidates, dtype=np.intp)
-        deltas = self.points[cand] - self.points[i]
-        sq_dist = np.einsum("ij,ij->i", deltas, deltas)
-        return cand[sq_dist <= eps * eps]
+        result = []
+        for j in candidates:
+            px, py = coords[j]
+            dx = px - qx
+            dy = py - qy
+            if dx * dx + dy * dy <= eps2:
+                result.append(j)
+        return result
 
 
 class BoxGraphIndex(SpatialIndex):
     """Uniform grid ("box graph") with cells of side ``epsilon``.
 
-    With cell side equal to ``epsilon``, every point within ``epsilon`` of a
-    query point must lie in the query's own cell or one of the eight neighbours
-    -- a fixed 3x3 block. Building the grid is O(N); each query touches a
-    constant number of cells, so the work is proportional to the points that
-    actually fall in that neighbourhood. For roughly uniform density this is the
-    closest of the three to O(N) overall.
+    Build cost is O(N). Each query touches a fixed 3×3 block of cells, so work is
+    proportional only to the points in that neighbourhood — O(1) per query under
+    constant density — refined by a pure-Python distance loop.
     """
 
-    def __init__(self, points: NDArray[np.float64], epsilon: float) -> None:
-        super().__init__(points, epsilon)
+    def __init__(self, coords: Coords, epsilon: float) -> None:
+        super().__init__(coords, epsilon)
         self.cells: dict[tuple[int, int], list[int]] = {}
+        self._cell_keys: list[tuple[int, int]] = []
+
         if self.n == 0:
-            self.origin = np.zeros(2, dtype=np.float64)
+            self._ox = 0.0
+            self._oy = 0.0
             return
 
-        # Anchor the grid at the data minimum so cell coordinates stay small.
-        self.origin = self.points.min(axis=0)
-        self._cell_coords = np.floor(
-            (self.points - self.origin) / self.epsilon
-        ).astype(np.int64)
-        for idx in range(self.n):
-            key = (int(self._cell_coords[idx, 0]), int(self._cell_coords[idx, 1]))
-            self.cells.setdefault(key, []).append(idx)
+        self._ox = min(p[0] for p in self.coords)
+        self._oy = min(p[1] for p in self.coords)
 
-    def region_query(self, i: int) -> NDArray[np.intp]:
-        cx, cy = int(self._cell_coords[i, 0]), int(self._cell_coords[i, 1])
-        eps = self.epsilon
+        for idx, (px, py) in enumerate(self.coords):
+            key = (
+                int(math.floor((px - self._ox) / epsilon)),
+                int(math.floor((py - self._oy) / epsilon)),
+            )
+            self._cell_keys.append(key)
+            bucket = self.cells.get(key)
+            if bucket is None:
+                self.cells[key] = [idx]
+            else:
+                bucket.append(idx)
+
+    def region_query(self, i: int) -> list[int]:
+        coords = self.coords
+        cx, cy = self._cell_keys[i]
+        qx, qy = coords[i]
+        eps2 = self.epsilon * self.epsilon
 
         candidates: list[int] = []
         for dx in (-1, 0, 1):
@@ -219,7 +232,11 @@ class BoxGraphIndex(SpatialIndex):
                 if bucket:
                     candidates.extend(bucket)
 
-        cand = np.asarray(candidates, dtype=np.intp)
-        deltas = self.points[cand] - self.points[i]
-        sq_dist = np.einsum("ij,ij->i", deltas, deltas)
-        return cand[sq_dist <= eps * eps]
+        result = []
+        for j in candidates:
+            px, py = coords[j]
+            dx_ = px - qx
+            dy_ = py - qy
+            if dx_ * dx_ + dy_ * dy_ <= eps2:
+                result.append(j)
+        return result

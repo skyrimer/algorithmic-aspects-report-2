@@ -12,7 +12,7 @@ from __future__ import annotations
 import numpy as np
 from numpy.typing import NDArray
 
-from spatial_algo.indices import SpatialIndex
+from spatial_algo.indices import SpatialIndex  # region_query now returns list[int]
 
 #: Label for points that belong to no cluster.
 NOISE = -1
@@ -49,7 +49,7 @@ def dbscan(index: SpatialIndex, minpts: int) -> NDArray[np.intp]:
             continue
 
         neighbors = index.region_query(i)
-        if neighbors.size < minpts:
+        if len(neighbors) < minpts:
             labels[i] = NOISE
             continue
 
@@ -91,7 +91,7 @@ def _expand_cluster(
 
         labels[point] = cluster_id
         point_neighbors = index.region_query(point)
-        if point_neighbors.size < minpts:
+        if len(point_neighbors) < minpts:
             continue  # density-reachable but not a core point itself
 
         for nb in point_neighbors:

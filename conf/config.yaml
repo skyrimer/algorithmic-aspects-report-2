@@ -3,14 +3,15 @@
 #   uv run main.py benchmark.repeats=3 benchmark.epsilon=0.3
 
 benchmark:
-  # N sweep: dense 100→2000 (resolves the crossover) + sparse anchors (shows O(N²) tail)
+  # N sweep: 100→2000 in steps of 100 (20 sizes).  All backends use pure-Python
+  # distance loops, so the measured cost reflects algorithmic work, not C kernels.
   sizes:
-    dense_start: 100
-    dense_stop: 2000
-    dense_step: 100
-    anchors: [3000, 5000, 7500, 10000]
+    dense_start: 50
+    dense_stop: 1000
+    dense_step: 50
+    anchors: []
   # DBSCAN parameters — held fixed across all N so only the data structure changes
-  epsilon: 0.5
+  epsilon: 0.7
   minpts: 5
   # Timing
   repeats: 30         # timed runs per (backend, size) cell
@@ -18,22 +19,47 @@ benchmark:
   confidence: 0.95    # Student-t CI level
   random_state: 42
   backends: [Linear, Quadtree, Box-graph]
-  # Lower bound on N for the asymptotic power-law fit.
-  # Below this, a fixed per-query overhead (the Python driver loop) flattens the
-  # slope; fitting only the tail gives the true complexity exponent.
-  asymptotic_min_n: 1000
+  # Lower bound on N for the asymptotic power-law fit.  With pure-Python queries
+  # the constant per-call overhead is proportionally smaller than before, so
+  # fitting from N=500 captures enough of the tail.
+  asymptotic_min_n: 100
 
 data:
   # Constant-density design: n_clusters = n_blob / points_per_cluster,
   # domain side ∝ cluster_spacing * sqrt(n_clusters).  This keeps each
   # epsilon-ball at O(1) points regardless of N.
-  points_per_cluster: 200
+  points_per_cluster: 50
   cluster_std: 1.0
   cluster_spacing: 10.0
-  noise_fraction: 0.10
+  noise_fraction: 0.05
 
 paths:
   results_dir: results
+
+# Experiment A (headline): density sweep at a fixed N.  All points form a single
+# Gaussian blob whose spread (cluster_std) is shrunk step by step, so the measured
+# neighbourhood size k rises from a small value toward N.  This locates the k at
+# which the linear scan catches up to / overtakes the structured indices.
+density:
+  n_fixed: 1500
+  cluster_std: [6.0, 4.0, 2.5, 1.5, 1.0, 0.6, 0.35, 0.2, 0.1]
+  fixed_clusters: 1
+  repeats: 15
+  warmup: 2
+
+# Experiment B: the same N-sweep under two scaling regimes.  "constant" keeps
+# density fixed as N grows (complexity classes separate); "fixed" holds the
+# domain fixed so density grows ∝ N (all backends collapse toward O(N²)).
+regimes:
+  scalings: [constant, fixed]
+  fixed_clusters: 3   # few clusters in a fixed box → density climbs fastest with N
+
+# Experiment C: lightweight sweep over epsilon to show the conclusions are stable
+# across the parameter space.  Fewer repeats suffice — we only need slopes.
+sensitivity:
+  epsilons: [0.5, 0.6, 0.7, 0.8]
+  repeats: 5
+  warmup: 1
 
 # Hydra housekeeping: stay in the original working directory and don't create
 # timestamped output folders next to the script.
